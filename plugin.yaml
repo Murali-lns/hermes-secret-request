@@ -1,0 +1,19 @@
+name: secret-request
+version: "0.1.0"
+description: "Let the agent ask for a password, API key or token through a private masked dialog in Hermes Desktop instead of the chat. The agent gets only a {{secret:NAME}} reference, which is swapped for the real value inside terminal and execute_code commands just before they run and masked again in their output. Values expire after 24 hours."
+manifest_version: 1
+requires_hermes: ">=0.23.5"
+author: Murali-lns
+license: MIT
+homepage: https://github.com/Murali-lns/hermes-secret-request
+kind: standalone
+capabilities: []
+provides_tools:
+  - request_secret
+  - list_secrets
+provides_hooks:
+  - pre_tool_call
+  - transform_terminal_output
+  - transform_tool_result
+requires_env: []
+python_dependencies: []

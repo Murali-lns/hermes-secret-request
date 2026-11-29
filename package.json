@@ -1,0 +1,6 @@
+{
+  "name": "hermes-secret-request",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test tests/" }
+}
