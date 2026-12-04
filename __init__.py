@@ -29,6 +29,10 @@ WAIT_S = 180
 POLL_S = 0.5
 SUBSTITUTED = {"terminal": "command", "execute_code": "code"}
 LOCAL_SURFACES = frozenset({"cli", "tui", "desktop"})
+# "" is the classic CLI process, which binds no launch policy. Integration launches ("tool"),
+# one-shot runs ("oneshot") and Hermes's own automation labels also report surface "cli", so the
+# launch label is checked too.
+LOCAL_SOURCES = frozenset({"", "cli", "tui", "gui"})
 _CTX = None
 
 REQUEST_SCHEMA = {
@@ -98,9 +102,10 @@ def _refusal():
         if ctx.fork_origin():
             return "Secrets are not available to background tasks."
         surface = ctx.session_surface()
+        source = ctx.session_source()
     except Exception:
         return "Secret Request could not confirm this is a local session, so it refused."
-    if surface not in LOCAL_SURFACES:
+    if surface not in LOCAL_SURFACES or source not in LOCAL_SOURCES:
         return ("Secrets work only in local Hermes sessions (CLI, TUI or Desktop), not in %s. "
                 "Do not ask the user to paste the secret into this chat." % (surface or "this context"))
     return None

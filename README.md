@@ -33,7 +33,7 @@ from Ctrl+K) to forget them sooner.
 | A command, code or path argument names the secret store | The call is blocked |
 | A secret with that name is already saved for this chat | The tool returns the reference without asking (pass `replace: true` to ask again) |
 | A different chat uses the reference | Blocked: values are bound to the chat that asked; ask again there |
-| A messaging chat (Telegram, Discord, Slack...), cron run, subagent or background task asks or uses a reference | Refused, unless you switch on **Allow outside local sessions** in the plugin's settings |
+| A messaging chat (Telegram, Discord, Slack...), cron run, subagent, background task, integration-launched (`--source tool`) or one-shot run asks or uses a reference | Refused, unless you switch on **Allow outside local sessions** in the plugin's settings |
 
 ## Install
 

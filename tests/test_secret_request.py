@@ -32,8 +32,8 @@ def load_package():
 class FakeCtx:
     """The PluginContext calls the plugin makes; defaults describe a local Desktop chat."""
 
-    def __init__(self, surface="desktop", cron=None, child=False, fork="", settings=None):
-        self.surface, self.cron, self.child, self.fork = surface, cron, child, fork
+    def __init__(self, surface="desktop", cron=None, child=False, fork="", settings=None, source="gui"):
+        self.surface, self.cron, self.child, self.fork, self.source = surface, cron, child, fork, source
         self.settings = settings or {}
 
     def get_config(self, key, default=None):
@@ -50,6 +50,9 @@ class FakeCtx:
 
     def session_surface(self):
         return self.surface
+
+    def session_source(self):
+        return self.source
 
 
 class Base(unittest.TestCase):
@@ -294,7 +297,8 @@ class LocalOnlyTests(Base):
 
     REMOTE = {"telegram chat": dict(surface="telegram"), "discord chat": dict(surface="discord"),
               "cron run": dict(surface="cli", cron=object()), "subagent": dict(surface="desktop", child=True),
-              "background fork": dict(surface="desktop", fork="background_review"), "no session": dict(surface="")}
+              "background fork": dict(surface="desktop", fork="background_review"), "no session": dict(surface=""),
+              "integration launch": dict(surface="cli", source="tool"), "one-shot run": dict(surface="cli", source="oneshot")}
 
     def test_remote_turns_are_refused_everywhere(self):
         self.save("API_TOKEN", "abc123secret")
@@ -314,9 +318,9 @@ class LocalOnlyTests(Base):
 
     def test_local_surfaces_resolve(self):
         self.save("API_TOKEN", "abc123secret")
-        for surface in ("cli", "tui", "desktop"):
-            with self.subTest(surface=surface):
-                self.pkg._CTX = FakeCtx(surface=surface)
+        for surface, source in (("cli", ""), ("cli", "cli"), ("tui", "tui"), ("desktop", "gui")):
+            with self.subTest(surface=surface, source=source):
+                self.pkg._CTX = FakeCtx(surface=surface, source=source)
                 out = self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"})
                 self.assertEqual(out["args"]["command"], "echo abc123secret")
 
