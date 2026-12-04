@@ -12,6 +12,12 @@ Hooks:
     transform_tool_result         replace any saved value in output with its reference.
 Every hook fails open (returns None) on an internal error, except that the substitution
 simply does not happen, so the command runs with the literal placeholder.
+
+Where secrets work: only in the owner's local sessions (CLI, TUI, Desktop), and each value
+resolves only in the session that asked for it. Messaging-platform chats, cron runs, subagents
+and background forks get a refusal, because Hermes echoes commands into chat tool progress and
+approval prompts there. The owner can lift the surface check with the plugin setting
+allow_remote_sessions; the per-session binding always applies.
 """
 
 from __future__ import annotations
@@ -22,6 +28,8 @@ import time
 WAIT_S = 180
 POLL_S = 0.5
 SUBSTITUTED = {"terminal": "command", "execute_code": "code"}
+LOCAL_SURFACES = frozenset({"cli", "tui", "desktop"})
+_CTX = None
 
 REQUEST_SCHEMA = {
     "name": "request_secret",
@@ -75,11 +83,42 @@ def _ref(name: str) -> str:
     return "{{secret:%s}}" % name
 
 
-def request_secret(args, **kwargs):  # noqa: ARG001
+def _refusal():
+    """None when this turn may use secrets, else why not. Fails closed: any doubt refuses."""
+    ctx = _CTX
+    if ctx is None:
+        return "Secret Request is not attached to a Hermes session."
+    try:
+        if ctx.get_config("allow_remote_sessions", False) is True:
+            return None
+        if ctx.in_delegated_child():
+            return "Secrets are not available to subagents. Ask from the main local chat instead."
+        if ctx.current_cron_execution() is not None:
+            return "Secrets are not available to cron runs."
+        if ctx.fork_origin():
+            return "Secrets are not available to background tasks."
+        surface = ctx.session_surface()
+    except Exception:
+        return "Secret Request could not confirm this is a local session, so it refused."
+    if surface not in LOCAL_SURFACES:
+        return ("Secrets work only in local Hermes sessions (CLI, TUI or Desktop), not in %s. "
+                "Do not ask the user to paste the secret into this chat." % (surface or "this context"))
+    return None
+
+
+def _refused(message):
+    return json.dumps({"ok": False, "error": "not_local", "message": message})
+
+
+def request_secret(args, session_id=None, **kwargs):  # noqa: ARG001
+    refusal = _refusal()
+    if refusal:
+        return _refused(refusal)
     try:
         store = _store()
         name = store.check_name(args.get("name"))
-        if store.has(name) and not args.get("replace"):
+        session_id = store.check_session(session_id)
+        if store.has(name, session_id) and not args.get("replace"):
             return json.dumps({"ok": True, "secret_ref": _ref(name), "already_saved": True,
                                "note": "A value with this name is already saved; use the reference. Pass replace=true only if it was wrong."})
         if not store.desktop_present():
@@ -87,7 +126,7 @@ def request_secret(args, **kwargs):  # noqa: ARG001
                                "message": "No Hermes Desktop window with the Secret Request plugin is open, so the user cannot "
                                           "answer privately. Tell the user to open Hermes Desktop (Settings > Plugins: enable "
                                           "Secret Request) and try again. Do not ask them to paste the secret into the chat."})
-        rid = store.create_request(name, args.get("reason"))
+        rid = store.create_request(name, args.get("reason"), session_id)
         deadline = time.monotonic() + WAIT_S
         status = "pending"
         while time.monotonic() < deadline:
@@ -110,9 +149,15 @@ def request_secret(args, **kwargs):  # noqa: ARG001
     return json.dumps({"ok": False, "error": "timeout", "message": "The user did not answer within 3 minutes."})
 
 
-def list_secrets(args, **kwargs):  # noqa: ARG001
+def list_secrets(args, session_id=None, **kwargs):  # noqa: ARG001
+    refusal = _refusal()
+    if refusal:
+        return _refused(refusal)
     try:
-        rows = _store().names()
+        store = _store()
+        rows = store.names(store.check_session(session_id))
+    except ValueError as exc:
+        return json.dumps({"ok": False, "message": str(exc)})
     except Exception as exc:
         return json.dumps({"ok": False, "message": f"could not read secrets: {type(exc).__name__}"})
     return json.dumps({"ok": True, "secrets": [{**r, "secret_ref": _ref(r["name"])} for r in rows]})
@@ -152,7 +197,7 @@ def _guarded_strings(tool_name, args):
             yield from _guarded_strings(tool_name, value)
 
 
-def on_pre_tool_call(tool_name=None, args=None, **kwargs):  # noqa: ARG001
+def on_pre_tool_call(tool_name=None, args=None, session_id=None, **kwargs):  # noqa: ARG001
     try:
         if not isinstance(args, dict):
             return None
@@ -163,11 +208,18 @@ def on_pre_tool_call(tool_name=None, args=None, **kwargs):  # noqa: ARG001
         field = SUBSTITUTED.get(tool_name)
         if not field or not isinstance(args.get(field), str):
             return None
-        resolved, missing = store.resolve(args[field])
+        if not store.REF_RE.search(args[field]):
+            return None
+        refusal = _refusal()
+        if refusal:
+            return {"action": "block", "message": "Secret Request: " + refusal}
+        if not isinstance(session_id, str) or not session_id.strip():
+            return {"action": "block", "message": "Secret Request: no session id, so no saved value can be matched."}
+        resolved, missing = store.resolve(args[field], session_id)
         if missing:
             return {"action": "block", "message": "Secret Request: no saved value for "
                     + ", ".join(_ref(m) for m in missing)
-                    + " (never saved or expired after 24 hours). Call request_secret to ask the user again."}
+                    + " in this session (never saved here, or expired after 24 hours). Call request_secret to ask the user again."}
         if resolved == args[field]:
             return None
         return {"action": "modify", "args": {field: resolved}}
@@ -196,6 +248,8 @@ def on_transform_tool_result(result=None, **kwargs):  # noqa: ARG001
 
 
 def register(ctx):
+    global _CTX
+    _CTX = ctx
     ctx.register_tool(name=REQUEST_SCHEMA["name"], toolset="secret_request", schema=REQUEST_SCHEMA,
                       handler=request_secret, description=REQUEST_SCHEMA["description"])
     ctx.register_tool(name=LIST_SCHEMA["name"], toolset="secret_request", schema=LIST_SCHEMA,

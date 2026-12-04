@@ -1,5 +1,5 @@
 name: secret-request
-version: "0.1.0"
+version: "0.2.0"
 description: "Let the agent ask for a password, API key or token through a private masked dialog in Hermes Desktop instead of the chat. The agent gets only a {{secret:NAME}} reference, which is swapped for the real value inside terminal and execute_code commands just before they run and masked again in their output. Values expire after 24 hours."
 manifest_version: 1
 requires_hermes: ">=0.23.5"
@@ -17,3 +17,9 @@ provides_hooks:
   - transform_tool_result
 requires_env: []
 python_dependencies: []
+config_schema:
+  allow_remote_sessions:
+    type: bool
+    default: false
+    label: Allow outside local sessions
+    description: "Off by default. When on, secrets also resolve in messaging chats, cron runs, subagents and background tasks. Hermes shows commands in chat tool progress and approval prompts there, so a substituted value can appear in that chat."

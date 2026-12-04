@@ -21,7 +21,7 @@ secret request card; an independent codebase.
    real value. If the value appears in any tool output, it is replaced by the reference again before
    the model sees it.
 
-Values expire after 24 hours. Click the key chip (or run **Secret Request: forget all saved secrets**
+Values expire after 24 hours, and each one works only in the chat that asked for it. Click the key chip (or run **Secret Request: forget all saved secrets**
 from Ctrl+K) to forget them sooner.
 
 | Situation | What happens |
@@ -31,7 +31,9 @@ from Ctrl+K) to forget them sooner.
 | No Hermes Desktop window has the plugin on | `request_secret` says so straight away instead of waiting |
 | A command uses an unknown or expired reference | The command is blocked with a message to ask again |
 | A command, code or path argument names the secret store | The call is blocked |
-| A secret with that name is already saved | The tool returns the reference without asking (pass `replace: true` to ask again) |
+| A secret with that name is already saved for this chat | The tool returns the reference without asking (pass `replace: true` to ask again) |
+| A different chat uses the reference | Blocked: values are bound to the chat that asked; ask again there |
+| A messaging chat (Telegram, Discord, Slack...), cron run, subagent or background task asks or uses a reference | Refused, unless you switch on **Allow outside local sessions** in the plugin's settings |
 
 ## Install
 
@@ -52,9 +54,12 @@ reports that no dialog is available.
   (file mode 0600, folder mode 0700), with a `desktop.heartbeat` file and a lock file beside it.
   Nothing else is written.
 - **Agent tools:** `request_secret` (creates a request, waits up to 3 minutes) and `list_secrets`
-  (names and minutes left, never values).
+  (names and minutes left for the calling chat, never values). Both work only in local CLI, TUI and
+  Desktop chats unless the owner enables `allow_remote_sessions`.
+- **Session binding:** each saved value records the session id that asked for it and resolves only in
+  that session. Asking for the same name from another chat replaces the value and moves the binding.
 - **Hooks:** `pre_tool_call` substitutes references in `terminal` `command` and `execute_code` `code`
-  only, and blocks a call whose command, code or path-like arguments name the store;
+  only, and only for the session that saved them in a local chat, and blocks a call whose command, code or path-like arguments name the store;
   `transform_terminal_output` and `transform_tool_result` replace saved values (6 characters or longer)
   in output with their reference.
 - **Backend routes** (`/api/plugins/secret-request/...`): `GET /pending` (request names and reasons,
@@ -74,7 +79,10 @@ reports that no dialog is available.
   arguments. A command that reaches the file by another spelling (wildcards, variables) is not
   blocked, though any value it prints is still scrubbed.
 - Your own screen can show the value: Hermes's command-approval prompt and the tool progress display
-  show the command after substitution. These go to you, not to the model.
+  show the command after substitution. In local chats these go to you, not to the model. That is why
+  messaging chats are refused by default: there the substituted command would land in the chat. If you
+  switch on **Allow outside local sessions**, accept that risk.
+- Other plugins' `post_tool_call` hooks receive the substituted command.
 - The store is plaintext on disk with owner-only permissions, like Hermes's own `.env`. It is not
   encrypted and not a password manager.
 

@@ -5,8 +5,10 @@ dashboard router (dashboard/plugin_api.py) can each load their own copy. They sh
 so every read-modify-write holds an fcntl lock.
 
 File layout (mode 0600, inside a 0700 directory):
-    {"requests": {id: {...}}, "secrets": {NAME: {"value": str, "expires": float}}}
-The model never sees a value: tools return {{secret:NAME}} references only.
+    {"requests": {id: {..., "session": str}}, "secrets": {NAME: {"value": str, "expires": float, "session": str}}}
+The model never sees a value: tools return {{secret:NAME}} references only. Each saved value is bound
+to the session that asked for it and resolves only there; asking again for the same NAME from another
+session replaces the value and moves the binding.
 """
 
 from __future__ import annotations
@@ -38,13 +40,11 @@ HEARTBEAT_FRESH_S = 30
 
 
 def data_dir() -> Path:
-    override = os.environ.get("SECRET_REQUEST_DATA_DIR")
-    if override:
-        path = Path(override)
-    else:
-        from plugins.plugin_storage import plugin_data_dir
+    # Always the active profile's own plugin-data folder: an environment override would let every
+    # profile share one store.
+    from plugins.plugin_storage import plugin_data_dir
 
-        path = Path(plugin_data_dir(PLUGIN_ID))
+    path = Path(plugin_data_dir(PLUGIN_ID))
     path.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(path, 0o700)
@@ -140,9 +140,16 @@ def desktop_present(now: float | None = None) -> bool:
 
 # ---- requests ---------------------------------------------------------------------------------
 
-def create_request(name, reason, now: float | None = None) -> str:
+def check_session(session_id) -> str:
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("no session id: secrets are bound to the session that asked for them")
+    return session_id
+
+
+def create_request(name, reason, session_id, now: float | None = None) -> str:
     now = time.time() if now is None else now
     name = check_name(name)
+    session_id = check_session(session_id)
     reason = (reason or "").strip()[:MAX_REASON] if isinstance(reason, str) else ""
     with _locked():
         data = _load(now)
@@ -150,7 +157,8 @@ def create_request(name, reason, now: float | None = None) -> str:
         if len(pending) >= MAX_PENDING:
             raise ValueError(f"too many open secret requests ({MAX_PENDING}); wait for the user to answer them")
         rid = _rand.token_hex(8)
-        data["requests"][rid] = {"id": rid, "name": name, "reason": reason, "created": now, "status": "pending"}
+        data["requests"][rid] = {"id": rid, "name": name, "reason": reason, "created": now, "status": "pending",
+                                 "session": session_id}
         _write(data)
     return rid
 
@@ -194,7 +202,7 @@ def answer(rid, value, now: float | None = None) -> str:
     with _locked():
         data = _load(now)
         rec = _close(data, rid, "answered", now)
-        data["secrets"][rec["name"]] = {"value": value, "expires": now + TTL_S}
+        data["secrets"][rec["name"]] = {"value": value, "expires": now + TTL_S, "session": rec.get("session", "")}
         _write(data)
     return rec["name"]
 
@@ -221,18 +229,20 @@ def cancel(rid, now: float | None = None) -> None:
 
 # ---- secrets ----------------------------------------------------------------------------------
 
-def names(now: float | None = None) -> list[dict]:
+def names(session_id=None, now: float | None = None) -> list[dict]:
+    """Saved names; the owner's dashboard passes no session and sees all of them."""
     now = time.time() if now is None else now
     with _locked():
         data = _load(now)
     return sorted(
-        ({"name": k, "expires_in_minutes": int((v["expires"] - now) // 60)} for k, v in data["secrets"].items()),
+        ({"name": k, "expires_in_minutes": int((v["expires"] - now) // 60)} for k, v in data["secrets"].items()
+         if session_id is None or v.get("session") == session_id),
         key=lambda r: r["name"],
     )
 
 
-def has(name, now: float | None = None) -> bool:
-    return any(r["name"] == name for r in names(now))
+def has(name, session_id, now: float | None = None) -> bool:
+    return any(r["name"] == name for r in names(check_session(session_id), now))
 
 
 def forget(name=None, now: float | None = None) -> int:
@@ -248,19 +258,19 @@ def forget(name=None, now: float | None = None) -> int:
     return count
 
 
-def _values(now: float) -> dict[str, str]:
+def _values(now: float, session_id=None) -> dict[str, str]:
     with _locked():
         data = _load(now)
-    return {k: v["value"] for k, v in data["secrets"].items()}
+    return {k: v["value"] for k, v in data["secrets"].items() if session_id is None or v.get("session") == session_id}
 
 
-def resolve(text: str, now: float | None = None) -> tuple[str, list[str]]:
-    """Replace every {{secret:NAME}} with its value. Returns (text, missing names)."""
+def resolve(text: str, session_id, now: float | None = None) -> tuple[str, list[str]]:
+    """Replace every {{secret:NAME}} saved for this session with its value. Returns (text, missing names)."""
     now = time.time() if now is None else now
     refs = set(REF_RE.findall(text))
     if not refs:
         return text, []
-    values = _values(now)
+    values = _values(now, check_session(session_id))
     missing = sorted(r for r in refs if r not in values)
     if missing:
         return text, missing

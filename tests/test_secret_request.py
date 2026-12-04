@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import threading
+import types
 import time
 import unittest
 from pathlib import Path
@@ -28,21 +29,51 @@ def load_package():
     return mod
 
 
+class FakeCtx:
+    """The PluginContext calls the plugin makes; defaults describe a local Desktop chat."""
+
+    def __init__(self, surface="desktop", cron=None, child=False, fork="", settings=None):
+        self.surface, self.cron, self.child, self.fork = surface, cron, child, fork
+        self.settings = settings or {}
+
+    def get_config(self, key, default=None):
+        return self.settings.get(key, default)
+
+    def in_delegated_child(self, include_subprocesses=False):
+        return self.child
+
+    def current_cron_execution(self):
+        return self.cron
+
+    def fork_origin(self):
+        return self.fork
+
+    def session_surface(self):
+        return self.surface
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {"SECRET_REQUEST_DATA_DIR": self.tmp.name})
-        self.env.start()
+        storage = types.ModuleType("plugins.plugin_storage")
+        storage.plugin_data_dir = lambda plugin_id: self.tmp.name
+        self.modules = mock.patch.dict(sys.modules, {"plugins": types.ModuleType("plugins"),
+                                                     "plugins.plugin_storage": storage})
+        self.modules.start()
         self.pkg = load_package()
+        self.pkg._CTX = FakeCtx()
         self.store = self.pkg._store()
 
     def tearDown(self):
-        self.env.stop()
+        self.modules.stop()
         self.tmp.cleanup()
 
-    def save(self, name, value):
-        rid = self.store.create_request(name, "test")
+    def save(self, name, value, session="s1"):
+        rid = self.store.create_request(name, "test", session)
         self.store.answer(rid, value)
+
+    def pre(self, tool, args, session="s1"):
+        return self.pkg.on_pre_tool_call(tool, args, session_id=session)
 
 
 class StoreTests(Base):
@@ -52,7 +83,7 @@ class StoreTests(Base):
         self.assertEqual(stat.S_IMODE(os.stat(Path(self.tmp.name) / "store.json").st_mode), 0o600)
 
     def test_pending_never_contains_values(self):
-        rid = self.store.create_request("API_TOKEN", "for curl")
+        rid = self.store.create_request("API_TOKEN", "for curl", "s1")
         self.assertEqual([r["name"] for r in self.store.pending()], ["API_TOKEN"])
         self.store.answer(rid, "abc123secret")
         self.assertEqual(self.store.pending(), [])
@@ -61,36 +92,36 @@ class StoreTests(Base):
     def test_bad_names_rejected(self):
         for bad in ["", "lower", "A", "1ABC", "A-B", "A" * 65, None, 5]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                self.store.create_request(bad, "x")
+                self.store.create_request(bad, "x", "s1")
 
     def test_values_expire_after_24_hours(self):
         now = time.time()
-        rid = self.store.create_request("API_TOKEN", "x", now=now)
+        rid = self.store.create_request("API_TOKEN", "x", "s1", now=now)
         self.store.answer(rid, "abc123secret", now=now)
-        self.assertTrue(self.store.has("API_TOKEN", now=now + 23 * 3600))
-        self.assertFalse(self.store.has("API_TOKEN", now=now + 24 * 3600 + 1))
+        self.assertTrue(self.store.has("API_TOKEN", "s1", now=now + 23 * 3600))
+        self.assertFalse(self.store.has("API_TOKEN", "s1", now=now + 24 * 3600 + 1))
 
     def test_answer_twice_or_unknown_id_fails(self):
-        rid = self.store.create_request("API_TOKEN", "x")
+        rid = self.store.create_request("API_TOKEN", "x", "s1")
         self.store.answer(rid, "abc123secret")
         with self.assertRaises(ValueError):
             self.store.answer(rid, "other-value")
         with self.assertRaises(ValueError):
             self.store.answer("nope", "value123")
         with self.assertRaises(ValueError):
-            self.store.answer(self.store.create_request("B_TOKEN", "x"), "")
+            self.store.answer(self.store.create_request("B_TOKEN", "x", "s1"), "")
 
     def test_pending_cap(self):
         for i in range(self.store.MAX_PENDING):
-            self.store.create_request(f"K_{i}", "x")
+            self.store.create_request(f"K_{i}", "x", "s1")
         with self.assertRaises(ValueError):
-            self.store.create_request("ONE_MORE", "x")
+            self.store.create_request("ONE_MORE", "x", "s1")
 
     def test_resolve_and_scrub(self):
         self.save("API_TOKEN", "abc123secret")
-        text, missing = self.store.resolve("curl -H 'X: {{secret:API_TOKEN}}'")
+        text, missing = self.store.resolve("curl -H 'X: {{secret:API_TOKEN}}'", "s1")
         self.assertEqual((text, missing), ("curl -H 'X: abc123secret'", []))
-        self.assertEqual(self.store.resolve("echo {{secret:NOPE_X}}")[1], ["NOPE_X"])
+        self.assertEqual(self.store.resolve("echo {{secret:NOPE_X}}", "s1")[1], ["NOPE_X"])
         self.assertEqual(self.store.scrub("got abc123secret back"), "got {{secret:API_TOKEN}} back")
 
     def test_short_values_not_scrubbed_globally(self):
@@ -125,7 +156,7 @@ class ToolTests(Base):
     def test_returns_reference_not_value(self):
         self.store.touch_heartbeat()
         t = self.answer_soon("abc123secret")
-        out = self.pkg.request_secret({"name": "API_TOKEN", "reason": "call the API"})
+        out = self.pkg.request_secret({"name": "API_TOKEN", "reason": "call the API"}, session_id="s1")
         t.join()
         self.assertNotIn("abc123secret", out)
         self.assertEqual(json.loads(out)["secret_ref"], "{{secret:API_TOKEN}}")
@@ -133,36 +164,36 @@ class ToolTests(Base):
     def test_decline(self):
         self.store.touch_heartbeat()
         t = self.answer_soon(decline=True)
-        out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}))
+        out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}, session_id="s1"))
         t.join()
         self.assertEqual(out["error"], "declined")
 
     def test_timeout_closes_request(self):
         self.store.touch_heartbeat()
         with mock.patch.object(self.pkg, "WAIT_S", 0.3):
-            out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}))
+            out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}, session_id="s1"))
         self.assertEqual(out["error"], "timeout")
         self.assertEqual(self.store.pending(), [])
 
     def test_no_desktop_fails_fast(self):
         start = time.monotonic()
-        out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}))
+        out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}, session_id="s1"))
         self.assertEqual(out["error"], "no_dialog")
         self.assertLess(time.monotonic() - start, 1)
         self.assertEqual(self.store.pending(), [])
 
     def test_existing_secret_reused_unless_replace(self):
         self.save("API_TOKEN", "abc123secret")
-        out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}))
+        out = json.loads(self.pkg.request_secret({"name": "API_TOKEN", "reason": "x"}, session_id="s1"))
         self.assertTrue(out["already_saved"])
 
     def test_invalid_name_is_error_json(self):
-        out = json.loads(self.pkg.request_secret({"name": "bad name", "reason": "x"}))
+        out = json.loads(self.pkg.request_secret({"name": "bad name", "reason": "x"}, session_id="s1"))
         self.assertEqual(out["error"], "invalid")
 
     def test_list_secrets_has_no_values(self):
         self.save("API_TOKEN", "abc123secret")
-        out = self.pkg.list_secrets({})
+        out = self.pkg.list_secrets({}, session_id="s1")
         self.assertNotIn("abc123secret", out)
         self.assertEqual(json.loads(out)["secrets"][0]["secret_ref"], "{{secret:API_TOKEN}}")
 
@@ -170,17 +201,17 @@ class ToolTests(Base):
 class HookTests(Base):
     def test_substitutes_in_terminal_and_execute_code(self):
         self.save("API_TOKEN", "abc123secret")
-        out = self.pkg.on_pre_tool_call("terminal", {"command": "echo {{secret:API_TOKEN}}"})
+        out = self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"})
         self.assertEqual(out, {"action": "modify", "args": {"command": "echo abc123secret"}})
-        out = self.pkg.on_pre_tool_call("execute_code", {"code": "t='{{secret:API_TOKEN}}'"})
+        out = self.pre("execute_code", {"code": "t='{{secret:API_TOKEN}}'"})
         self.assertEqual(out["args"]["code"], "t='abc123secret'")
 
     def test_other_tools_keep_placeholder(self):
         self.save("API_TOKEN", "abc123secret")
-        self.assertIsNone(self.pkg.on_pre_tool_call("write_file", {"path": "a", "content": "{{secret:API_TOKEN}}"}))
+        self.assertIsNone(self.pre("write_file", {"path": "a", "content": "{{secret:API_TOKEN}}"}))
 
     def test_unknown_reference_blocks(self):
-        out = self.pkg.on_pre_tool_call("terminal", {"command": "echo {{secret:MISSING_X}}"})
+        out = self.pre("terminal", {"command": "echo {{secret:MISSING_X}}"})
         self.assertEqual(out["action"], "block")
 
     def test_store_path_blocked_for_any_tool(self):
@@ -188,24 +219,24 @@ class HookTests(Base):
                            ("terminal", {"command": "cat ~/.hermes/plugin-data/secret-request/store.json"}),
                            ("search_files", {"pattern": "x", "path": self.tmp.name})]:
             with self.subTest(tool=tool):
-                self.assertEqual(self.pkg.on_pre_tool_call(tool, args)["action"], "block")
+                self.assertEqual(self.pre(tool, args)["action"], "block")
 
     def test_plain_command_untouched(self):
-        self.assertIsNone(self.pkg.on_pre_tool_call("terminal", {"command": "ls -la"}))
+        self.assertIsNone(self.pre("terminal", {"command": "ls -la"}))
 
     def test_plugin_source_files_stay_editable(self):
         for tool, args in [("patch", {"path": "/home/u/Projects/secret-request/store.py", "old_string": "a", "new_string": "b"}),
                            ("terminal", {"command": "python3 ~/code/secret-request/store.py"}),
                            ("write_file", {"path": "README.md", "content": "values live in plugin-data/secret-request/store.json"})]:
             with self.subTest(tool=tool):
-                self.assertIsNone(self.pkg.on_pre_tool_call(tool, args))
+                self.assertIsNone(self.pre(tool, args))
 
     def test_store_path_blocked_in_workdir_and_nested_paths(self):
         for tool, args in [("terminal", {"command": "cat store.json", "workdir": self.tmp.name}),
                            ("some_mcp_tool", {"options": {"file_path": os.path.join(self.tmp.name, "store.json")}}),
                            ("search_files", {"paths": [self.tmp.name]})]:
             with self.subTest(tool=tool):
-                out = self.pkg.on_pre_tool_call(tool, args)
+                out = self.pre(tool, args)
                 self.assertEqual((out or {}).get("action"), "block")
 
     def test_output_scrubbed(self):
@@ -216,7 +247,7 @@ class HookTests(Base):
 
     def test_hooks_fail_open(self):
         with mock.patch.object(self.pkg, "_store", side_effect=RuntimeError("boom")):
-            self.assertIsNone(self.pkg.on_pre_tool_call("terminal", {"command": "echo {{secret:A_B}}"}))
+            self.assertIsNone(self.pre("terminal", {"command": "echo {{secret:A_B}}"}))
             self.assertIsNone(self.pkg.on_transform_tool_result(result="x"))
 
 
@@ -237,7 +268,7 @@ class RouterTests(Base):
         self.api_store = api.store
 
     def test_round_trip_never_returns_value(self):
-        rid = self.store.create_request("API_TOKEN", "x")
+        rid = self.store.create_request("API_TOKEN", "x", "s1")
         pending = self.client.get("/pending").json()
         self.assertEqual(pending["requests"][0]["id"], rid)
         self.assertTrue(self.store.desktop_present())
@@ -256,6 +287,69 @@ class RouterTests(Base):
     def test_forget_all(self):
         self.save("API_TOKEN", "abc123secret")
         self.assertEqual(self.client.post("/forget", json={}).json()["forgotten"], 1)
+
+
+class LocalOnlyTests(Base):
+    """Requirement: secrets resolve only in the owner's local session that asked for them."""
+
+    REMOTE = {"telegram chat": dict(surface="telegram"), "discord chat": dict(surface="discord"),
+              "cron run": dict(surface="cli", cron=object()), "subagent": dict(surface="desktop", child=True),
+              "background fork": dict(surface="desktop", fork="background_review"), "no session": dict(surface="")}
+
+    def test_remote_turns_are_refused_everywhere(self):
+        self.save("API_TOKEN", "abc123secret")
+        self.store.touch_heartbeat()
+        for label, kwargs in self.REMOTE.items():
+            with self.subTest(context=label):
+                self.pkg._CTX = FakeCtx(**kwargs)
+                out = self.pre("terminal", {"command": "curl -H 'X: {{secret:API_TOKEN}}'"})
+                self.assertEqual(out["action"], "block")
+                self.assertNotIn("abc123secret", json.dumps(out))
+                listed = json.loads(self.pkg.list_secrets({}, session_id="s1"))
+                self.assertEqual(listed["error"], "not_local")
+                self.assertNotIn("API_TOKEN", json.dumps(listed))
+                asked = json.loads(self.pkg.request_secret({"name": "NEW_TOKEN", "reason": "x"}, session_id="s1"))
+                self.assertEqual(asked["error"], "not_local")
+        self.assertEqual(self.store.pending(), [])
+
+    def test_local_surfaces_resolve(self):
+        self.save("API_TOKEN", "abc123secret")
+        for surface in ("cli", "tui", "desktop"):
+            with self.subTest(surface=surface):
+                self.pkg._CTX = FakeCtx(surface=surface)
+                out = self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"})
+                self.assertEqual(out["args"]["command"], "echo abc123secret")
+
+    def test_owner_opt_in_lifts_the_surface_check_but_not_the_session_binding(self):
+        self.save("API_TOKEN", "abc123secret")
+        self.pkg._CTX = FakeCtx(surface="telegram", settings={"allow_remote_sessions": True})
+        self.assertEqual(self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"})["args"]["command"], "echo abc123secret")
+        self.assertEqual(self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"}, session="s2")["action"], "block")
+
+    def test_value_resolves_only_in_the_session_that_asked(self):
+        self.save("API_TOKEN", "abc123secret", session="s1")
+        out = self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"}, session="s2")
+        self.assertEqual(out["action"], "block")
+        self.assertEqual(json.loads(self.pkg.list_secrets({}, session_id="s2"))["secrets"], [])
+        self.assertEqual(len(json.loads(self.pkg.list_secrets({}, session_id="s1"))["secrets"]), 1)
+        self.assertEqual(self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"}, session=None)["action"], "block")
+
+    def test_unknown_or_broken_context_fails_closed(self):
+        self.save("API_TOKEN", "abc123secret")
+        self.pkg._CTX = None
+        self.assertEqual(self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"})["action"], "block")
+        broken = FakeCtx()
+        broken.session_surface = mock.Mock(side_effect=RuntimeError("no session"))
+        self.pkg._CTX = broken
+        self.assertEqual(self.pre("terminal", {"command": "echo {{secret:API_TOKEN}}"})["action"], "block")
+
+    def test_commands_without_references_are_not_gated(self):
+        self.pkg._CTX = FakeCtx(surface="telegram")
+        self.assertIsNone(self.pre("terminal", {"command": "ls -la"}))
+
+    def test_store_location_ignores_environment_overrides(self):
+        with mock.patch.dict(os.environ, {"SECRET_REQUEST_DATA_DIR": "/tmp/shared-store"}):
+            self.assertEqual(str(self.store.data_dir()), self.tmp.name)
 
 
 class StaticTests(unittest.TestCase):
