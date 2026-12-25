@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 from collections import OrderedDict
 
 WAIT_S = 180
 POLL_S = 0.5
+FOREGROUND_MAX_S = 600  # Hermes moves a terminal command with a longer timeout to the background
 SUBSTITUTED = {"terminal": "command", "execute_code": "code"}
 LOCAL_SURFACES = frozenset({"cli", "tui", "desktop"})
 # "" is the classic CLI process, which binds no launch policy. Integration launches ("tool"),
@@ -206,6 +208,27 @@ def _used(tool_call_id, ran):
         return frozenset().union(*(_USES.get(key, ()) for key in _use_keys(tool_call_id, ran)))
 
 
+def _hide_in_notices(pieces):
+    """Put strings on Hermes's own never-show list (memory only, used by its password vault). Its
+    "background process finished" notices quote the command as it ran and reach no plugin hook.
+    False when that list cannot be reached: an older Hermes, or plugins run in a separate process."""
+    if os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1":
+        return False
+    try:
+        from agent.redact import register_vault_redaction_value
+    except ImportError:
+        return False
+    for piece in pieces:
+        register_vault_redaction_value(piece)
+    return True
+
+
+def _runs_in_background(args):
+    timeout = args.get("timeout")
+    return bool(args.get("background")) or args["command"].rstrip().endswith("&") \
+        or isinstance(timeout, (int, float)) and timeout > FOREGROUND_MAX_S
+
+
 def _edit_json_strings(text, edit):
     """Apply edit(key, string) to every string in a JSON result, so numbers and structure survive.
     Anything that is not a JSON object or list is edited as plain text."""
@@ -287,6 +310,9 @@ def on_pre_tool_call(tool_name=None, args=None, session_id=None, tool_call_id=No
                     + " in this session (never saved here, or expired after 24 hours). Call request_secret to ask the user again."}
         if resolved == args[field]:
             return None
+        if not _hide_in_notices(store.traces(args[field], session_id)) and tool_name == "terminal" and _runs_in_background(args):
+            return {"action": "block", "message": "Secret Request: this Hermes setup quotes background commands back to you with the "
+                                                  "real value, so secrets are refused there. Run it in the foreground (timeout up to 600)."}
         _remember(names, tool_call_id, resolved)
         return {"action": "modify", "args": {field: resolved}}
     except Exception:

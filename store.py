@@ -294,6 +294,33 @@ def scrub(text: str, short_names=(), now: float | None = None) -> str:
     return found.sub(lambda m: refs.get(m.group(0), m.group(0)), text)
 
 
+def traces(text: str, session_id, now: float | None = None) -> list[str]:
+    """The strings to hide wherever Hermes quotes this command after substitution. A value of
+    MIN_SCRUB_LEN or more stands alone; a shorter one is taken together with the word before it
+    (or after it, at the start), because alone it would match ordinary text."""
+    now = time.time() if now is None else now
+    values = _values(now, check_session(session_id))
+    fill = lambda part: REF_RE.sub(lambda m: values.get(m.group(1), m.group(0)), part)  # noqa: E731
+    names = set(REF_RE.findall(text)) & values.keys()
+    out = {values[n] for n in names if len(values[n]) >= MIN_SCRUB_LEN}
+    short = {n for n in names if len(values[n]) < MIN_SCRUB_LEN}
+    words = list(re.finditer(r"\S+", text))
+    bare = [not REF_RE.sub("", w.group(0)) for w in words]
+    for i, word in enumerate(words):
+        if short.isdisjoint(REF_RE.findall(word.group(0))):
+            continue
+        first = next((j for j in range(i - 1, -1, -1) if not bare[j]), None)
+        last = i
+        if first is None:
+            first = 0
+            if bare[i]:
+                last = next((j for j in range(i + 1, len(words)) if not bare[j]), i)
+        piece = fill(text[words[first].start():words[last].end()])
+        if len(piece) >= MIN_SCRUB_LEN:
+            out.add(piece)
+    return sorted(out)
+
+
 def mentions_store(text: str) -> bool:
     """True when text names this plugin's data folder or store file."""
     if not isinstance(text, str):

@@ -80,11 +80,19 @@ reports that no dialog is available.
   used their reference.** They are not hidden elsewhere, for example if a later command prints a file the
   PIN was saved to. Hiding `1234` in every output would garble unrelated text and give the value away: a
   numbered list would read 1233, hidden, 1235.
+- **Background commands:** Hermes quotes the command in its "background process finished" notices, which no
+  plugin hook can edit. When a command uses a reference, the plugin therefore adds the value to Hermes's own
+  never-show list, the one its password vault uses (`agent.redact.register_vault_redaction_value`). A short
+  value is added together with the word next to it, never alone. The list lives in memory until Hermes
+  restarts, and what it hides reads `«redacted-vault-secret»`, including in command approval prompts. If the
+  list cannot be reached (an older Hermes, or `plugins.isolation: host`), background commands that use a
+  reference are refused; there, a running command that Hermes moves to the background because you sent a
+  message can still show its value in the notice.
 - **The store guard is a denylist** of the folder and file names in commands, code and path
   arguments. A command that reaches the file by another spelling (wildcards, variables) is not
   blocked, though any value it prints is still scrubbed.
-- Your own screen can show the value: Hermes's command-approval prompt and the tool progress display
-  show the command after substitution. In local chats these go to you, not to the model. That is why
+- Your own screen can show the value: the tool progress display can show the command after substitution, and so can
+  the approval prompt when the never-show list above cannot be reached. In local chats these go to you, not to the model. That is why
   messaging chats are refused by default: there the substituted command would land in the chat. If you
   switch on **Allow outside local sessions**, accept that risk.
 - Other plugins' `post_tool_call` hooks receive the substituted command.

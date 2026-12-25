@@ -339,6 +339,63 @@ class ShortValueTests(Base):
         self.assertLessEqual(len(self.pkg._USES), self.pkg.MAX_USES)
 
 
+class NoticeTests(Base):
+    """Requirement: Hermes's own "background process finished" notices, which quote the command as it
+    ran and reach no plugin hook, must not carry a saved value."""
+
+    def setUp(self):
+        super().setUp()
+        self.hidden = []
+        redact = types.ModuleType("agent.redact")
+        redact.register_vault_redaction_value = self.hidden.append
+        self.agent = mock.patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.redact": redact})
+        self.agent.start()
+        self.addCleanup(self.agent.stop)
+        self.save("API_TOKEN", "abc123secret")
+        self.save("PIN_CODE", "1234")
+
+    def notice(self, template, **args):
+        """The command as Hermes would quote it: values on the hidden list removed, longest first."""
+        text = self.pre("terminal", {"command": template, **args})["args"]["command"]
+        for piece in sorted(self.hidden, key=len, reverse=True):
+            text = text.replace(piece, "<hidden>")
+        return text
+
+    def test_long_value_is_hidden_and_the_rest_of_the_command_stays(self):
+        self.assertEqual(self.notice("curl -H 'X: {{secret:API_TOKEN}}' site", background=True), "curl -H 'X: <hidden>' site")
+
+    def test_foreground_commands_too_because_they_can_move_to_the_background(self):
+        self.assertNotIn("abc123secret", self.notice("curl {{secret:API_TOKEN}}"))
+
+    def test_short_value_is_hidden_with_its_neighbour_never_alone(self):
+        for template in ["door unlock {{secret:PIN_CODE}} now", "PIN={{secret:PIN_CODE}} door", "{{secret:PIN_CODE}} door",
+                         "door {{secret:PIN_CODE}} {{secret:PIN_CODE}} {{secret:PIN_CODE}}", "door x{{secret:PIN_CODE}}\nok"]:
+            with self.subTest(template=template):
+                self.hidden.clear()
+                self.assertNotIn("1234", self.notice(template))
+                self.assertNotIn("1234", self.hidden)  # alone it would blank ordinary text everywhere
+
+    def test_execute_code_values_are_hidden_too(self):
+        self.pre("execute_code", {"code": "t='{{secret:API_TOKEN}}'"})
+        self.assertEqual(self.hidden, ["abc123secret"])
+
+    def test_background_is_refused_when_the_list_is_unavailable(self):
+        def blocked(**args):
+            out = self.pre("terminal", {"command": "curl {{secret:API_TOKEN}}", **args})
+            self.assertNotIn("abc123secret", json.dumps(out) if out["action"] == "block" else "")
+            return out["action"] == "block"
+
+        broken = {"old Hermes": mock.patch.dict(sys.modules, {"agent.redact": types.ModuleType("agent.redact")}),
+                  "separate plugin process": mock.patch.dict(os.environ, {"HERMES_PLUGIN_HOST_PROCESS": "1"})}
+        for label, patcher in broken.items():
+            with self.subTest(label), patcher:
+                self.assertTrue(blocked(background=True))
+                self.assertTrue(blocked(timeout=601))
+                self.assertEqual(self.pre("terminal", {"command": "x {{secret:API_TOKEN}} &"})["action"], "block")
+                self.assertFalse(blocked())
+        self.assertFalse(blocked(background=True))
+
+
 class RouterTests(Base):
     def setUp(self):
         super().setUp()
