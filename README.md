@@ -9,7 +9,8 @@ secret request card; an independent codebase.
 1. The agent calls `request_secret(name="GITHUB_TOKEN", reason="Create the release with the GitHub API")`.
 2. Hermes Desktop opens a dialog: **Hermes is asking for GITHUB_TOKEN**, with a masked field and
    **Save securely**, **Decline** and **Later** buttons. A key chip in the status bar shows waiting requests.
-3. You type the value and click **Save securely**. The value goes straight to this plugin's own
+3. You type the value and click **Save securely**. The eye button shows what you typed, on your screen
+   only; it hides again when you click it, save, or switch to another window. The value goes straight to this plugin's own
    backend route and is saved in a private file. It is not added to the chat.
 4. The agent receives only the reference `{{secret:GITHUB_TOKEN}}` and uses it in a command:
 

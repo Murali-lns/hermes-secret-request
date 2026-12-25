@@ -51,9 +51,10 @@ test('imports only the SDK, react and react/jsx-runtime', () => {
   assert.ok(!/document\.querySelector|eval\(|new Function/.test(src))
 })
 
-test('the password field is masked and the value only goes to /answer', () => {
+test('the password field is masked by default and the value only goes to /answer', () => {
   const src = readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')
-  assert.match(src, /type: 'password'/)
+  assert.match(src, /\[shown, setShown\] = useState\(false\)/)
+  assert.match(src, /type: shown \? 'text' : 'password'/)
   assert.match(src, /send\('\/answer', \{ id: request\.id, value \}/)
   assert.ok(!/composer|insertText|writeClipboard|localStorage|storage\.set/.test(src))
 })

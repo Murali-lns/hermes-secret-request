@@ -48,14 +48,41 @@ function usePending() {
 function RequestDialog({ request }) {
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
+  const [shown, setShown] = useState(false)
+  const field = useRef(null)
+  const caret = useRef(null)
 
   useEffect(() => {
     setValue('')
     setBusy(false)
+    setShown(false)
   }, [request.id])
+
+  // Changing the field's type sends the cursor to the start; put it back.
+  const show = next => {
+    const el = field.current
+    if (el) caret.current = [el.selectionStart, el.selectionEnd]
+    setShown(next)
+  }
+  useEffect(() => {
+    const el = field.current
+    if (el && caret.current) {
+      el.getBoundingClientRect() // forces layout, which is when Chromium resets the cursor
+      el.setSelectionRange(...caret.current)
+    }
+    caret.current = null
+  }, [shown])
+
+  // Mask again when you switch away, so the value is not left readable on screen.
+  useEffect(() => {
+    const hide = () => show(false)
+    window.addEventListener('blur', hide)
+    return () => window.removeEventListener('blur', hide)
+  }, [])
 
   const send = async (path, body, doneMessage) => {
     setBusy(true)
+    setShown(false)
     try {
       await api(path, { method: 'POST', body })
       setValue('')
@@ -94,14 +121,28 @@ function RequestDialog({ request }) {
           onSubmit: save,
           children: [
             jsx(Input, {
+              ref: field,
               autoFocus: true,
               autoComplete: 'off',
               spellCheck: false,
               disabled: busy,
               onChange: event => setValue(event.target.value),
               placeholder: request.name,
-              type: 'password',
-              value
+              type: shown ? 'text' : 'password',
+              value,
+              suffix: jsx('button', {
+                type: 'button',
+                'aria-label': shown ? 'Hide what I type' : 'Show what I type',
+                'aria-pressed': shown,
+                title: shown ? 'Hide' : 'Show',
+                disabled: busy,
+                className: 'inline-flex items-center hover:text-foreground',
+                // The Input's suffix slot ignores clicks unless its child opts back in.
+                style: { pointerEvents: 'auto', cursor: 'pointer' },
+                onMouseDown: event => event.preventDefault(), // keep the cursor in the field
+                onClick: () => show(!shown),
+                children: jsx(Codicon, { name: shown ? 'eye-closed' : 'eye' })
+              })
             }),
             jsx('div', {
               className: 'text-xs text-(--ui-text-tertiary)',
