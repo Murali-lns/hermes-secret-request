@@ -35,7 +35,7 @@ REQUEST_TTL_S = 300  # an unanswered request disappears after 5 minutes
 MAX_PENDING = 5
 MAX_VALUE = 8192
 MAX_REASON = 300
-MIN_SCRUB_LEN = 6  # shorter values are too likely to match ordinary text
+MIN_SCRUB_LEN = 6  # shorter values match ordinary text, so they are hidden only where they were used
 HEARTBEAT_FRESH_S = 30
 
 
@@ -277,16 +277,21 @@ def resolve(text: str, session_id, now: float | None = None) -> tuple[str, list[
     return REF_RE.sub(lambda m: values[m.group(1)], text), []
 
 
-def scrub(text: str, now: float | None = None) -> str:
-    """Replace any saved value found in text with its {{secret:NAME}} reference."""
+def scrub(text: str, short_names=(), now: float | None = None) -> str:
+    """Replace saved values found in text with their {{secret:NAME}} reference: every value of
+    MIN_SCRUB_LEN or more, plus the shorter ones named in short_names."""
     if not isinstance(text, str) or not text:
         return text
     now = time.time() if now is None else now
-    values = _values(now)
-    for name, value in sorted(values.items(), key=lambda kv: -len(kv[1])):
-        if len(value) >= MIN_SCRUB_LEN and value in text:
-            text = text.replace(value, "{{secret:%s}}" % name)
-    return text
+    refs = {}
+    for name, value in _values(now).items():
+        if len(value) >= MIN_SCRUB_LEN or name in short_names:
+            refs.setdefault(value, "{{secret:%s}}" % name)
+    if not any(value in text for value in refs):
+        return text
+    # One pass that steps over existing references, so a short value cannot match inside one.
+    found = re.compile("|".join([REF_RE.pattern, *map(re.escape, sorted(refs, key=len, reverse=True))]))
+    return found.sub(lambda m: refs.get(m.group(0), m.group(0)), text)
 
 
 def mentions_store(text: str) -> bool:

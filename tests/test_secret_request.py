@@ -254,6 +254,91 @@ class HookTests(Base):
             self.assertIsNone(self.pkg.on_transform_tool_result(result="x"))
 
 
+class ShortValueTests(Base):
+    """Requirement: a value under 6 characters is hidden in the output of a command that used it,
+    and unrelated output is left alone (hiding it there would point at the value)."""
+
+    REF = "{{secret:PIN_CODE}}"
+
+    def setUp(self):
+        super().setUp()
+        self.save("PIN_CODE", "1234")
+
+    def run_call(self, tool="terminal", field="command", text="unlock {{secret:PIN_CODE}}", call="c1"):
+        out = self.pkg.on_pre_tool_call(tool, {field: text}, session_id="s1", tool_call_id=call)
+        return out["args"][field] if out else text
+
+    def term(self, output, command, call=""):
+        out = self.pkg.on_transform_terminal_output(output=output, command=command, tool_call_id=call)
+        return output if out is None else out
+
+    def result(self, tool, args, result, call=""):
+        out = self.pkg.on_transform_tool_result(tool_name=tool, args=args, result=result, tool_call_id=call)
+        return result if out is None else out
+
+    def test_hidden_in_the_output_of_the_command_that_used_it(self):
+        command = self.run_call()
+        self.assertEqual(self.term("code=1234 x1234y", command, "c1"), f"code={self.REF} x{self.REF}y")
+
+    def test_hidden_when_only_the_call_id_or_only_the_command_matches(self):
+        command = self.run_call()
+        self.assertEqual(self.term("1234", "rewritten by another plugin", "c1"), self.REF)
+        self.assertEqual(self.term("1234", command), self.REF)  # background output has no call id
+
+    def test_hidden_in_execute_code_and_error_results(self):
+        code = self.run_call("execute_code", "code", "p='{{secret:PIN_CODE}}'")
+        out = json.loads(self.result("execute_code", {"code": code}, json.dumps({"output": "1234\n", "error": "bad 1234"}), "c1"))
+        self.assertEqual(out, {"output": self.REF + "\n", "error": "bad " + self.REF})
+
+    def test_result_stays_valid_json_with_working_ids_and_numbers(self):
+        command = self.run_call()
+        raw = json.dumps({"output": "1234", "exit_code": 1234, "session_id": "proc_1234"})
+        out = json.loads(self.result("terminal", {"command": command}, raw, "c1"))
+        self.assertEqual(out, {"output": self.REF, "exit_code": 1234, "session_id": "proc_1234"})
+
+    def test_plain_text_and_bare_number_results(self):
+        command = self.run_call()
+        self.assertEqual(self.result("terminal", {"command": command}, "1234", "c1"), self.REF)
+        self.assertEqual(self.result("terminal", {"command": command}, "pin 1234", "c1"), "pin " + self.REF)
+
+    def test_unrelated_output_is_untouched(self):
+        self.run_call()
+        self.assertEqual(self.term("1233\n1234\n1235", "seq 1233 1235", "c2"), "1233\n1234\n1235")
+        self.assertEqual(self.result("read_file", {"path": "a"}, '{"content": "1234|x"}', "c3"), '{"content": "1234|x"}')
+
+    def test_a_reused_call_id_does_not_keep_hiding(self):
+        self.run_call()
+        self.run_call(text="seq 1233 1235")
+        self.assertEqual(self.term("1234", "seq 1233 1235", "c1"), "1234")
+
+    def test_background_command_text_is_hidden_in_process_results(self):
+        command = self.run_call()
+        raw = json.dumps({"processes": [{"session_id": "proc_1234", "command": command, "output_preview": "got 1234", "pid": 1234}]})
+        row = json.loads(self.result("process_manage", {"action": "list"}, raw, "c2"))["processes"][0]
+        self.assertEqual(row, {"session_id": "proc_1234", "command": "unlock " + self.REF,
+                               "output_preview": "got " + self.REF, "pid": 1234})
+
+    def test_references_already_in_the_text_survive_a_second_pass(self):
+        self.save("TINY_E", "E")
+        command = self.run_call(text="x {{secret:TINY_E}} {{secret:PIN_CODE}}")
+        once = self.term("E 1234", command, "c1")
+        self.assertEqual(once, "{{secret:TINY_E}} " + self.REF)
+        self.assertEqual(self.result("terminal", {"command": command}, once, "c1"), once)
+
+    def test_long_values_are_still_hidden_everywhere(self):
+        self.save("API_TOKEN", "abc123secret")
+        self.assertEqual(self.term("abc123secret", "ls", "c9"), "{{secret:API_TOKEN}}")
+
+    def test_the_value_itself_is_not_kept_in_memory(self):
+        self.run_call()
+        self.assertNotIn("1234", repr(self.pkg._USES))
+
+    def test_memory_of_past_commands_is_bounded(self):
+        for i in range(self.pkg.MAX_USES + 20):
+            self.run_call(text="echo %d {{secret:PIN_CODE}}" % i, call=f"call{i}")
+        self.assertLessEqual(len(self.pkg._USES), self.pkg.MAX_USES)
+
+
 class RouterTests(Base):
     def setUp(self):
         super().setUp()

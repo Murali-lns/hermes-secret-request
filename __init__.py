@@ -9,7 +9,8 @@ Hooks:
                                   and execute_code `code` just before they run; blocks an
                                   unknown/expired reference and any tool call naming the store.
   * transform_terminal_output,
-    transform_tool_result         replace any saved value in output with its reference.
+    transform_tool_result         replace any saved value in output with its reference; values
+                                  under 6 characters only in output of the command that used them.
 Every hook fails open (returns None) on an internal error, except that the substitution
 simply does not happen, so the command runs with the literal placeholder.
 
@@ -22,8 +23,11 @@ allow_remote_sessions; the per-session binding always applies.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
 import time
+from collections import OrderedDict
 
 WAIT_S = 180
 POLL_S = 0.5
@@ -170,6 +174,60 @@ def list_secrets(args, session_id=None, **kwargs):  # noqa: ARG001
 
 # ---- hooks ------------------------------------------------------------------------------------
 
+# Which secrets each recent command used, keyed by call id and by a hash of the command as it ran
+# (background output arrives later with only the command). Names only, never values. Short values are
+# hidden only in these commands' output: hiding "1234" in an unrelated numbered list would reveal it.
+MAX_USES = 512
+_USES = OrderedDict()
+_USES_LOCK = threading.Lock()
+KEEP_KEYS = {"session_id", "status"}  # the agent needs these intact to follow up on a call
+PROCESS_KEYS = {"command", "output_preview"}
+
+
+def _use_keys(tool_call_id, ran):
+    if tool_call_id:
+        yield "id:%s" % tool_call_id
+    if isinstance(ran, str) and ran:
+        yield "ran:" + hashlib.sha256(ran.encode("utf-8", "replace")).hexdigest()
+
+
+def _remember(names, tool_call_id, ran=None):
+    with _USES_LOCK:
+        for key in _use_keys(tool_call_id, ran):
+            _USES.pop(key, None)
+            if names:
+                _USES[key] = names
+        while len(_USES) > MAX_USES:
+            _USES.popitem(last=False)
+
+
+def _used(tool_call_id, ran):
+    with _USES_LOCK:
+        return frozenset().union(*(_USES.get(key, ()) for key in _use_keys(tool_call_id, ran)))
+
+
+def _edit_json_strings(text, edit):
+    """Apply edit(key, string) to every string in a JSON result, so numbers and structure survive.
+    Anything that is not a JSON object or list is edited as plain text."""
+    def walk(key, value):
+        if isinstance(value, str):
+            return edit(key, value)
+        if isinstance(value, dict):
+            return {k: walk(k, v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(key, v) for v in value]
+        return value
+
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if not isinstance(data, (dict, list)):
+        return edit(None, text)
+    clean = walk(None, data)
+    return text if clean == data else json.dumps(clean, ensure_ascii=False)
+
+
 def _strings(value):
     if isinstance(value, str):
         yield value
@@ -202,7 +260,7 @@ def _guarded_strings(tool_name, args):
             yield from _guarded_strings(tool_name, value)
 
 
-def on_pre_tool_call(tool_name=None, args=None, session_id=None, **kwargs):  # noqa: ARG001
+def on_pre_tool_call(tool_name=None, args=None, session_id=None, tool_call_id=None, **kwargs):  # noqa: ARG001
     try:
         if not isinstance(args, dict):
             return None
@@ -213,7 +271,9 @@ def on_pre_tool_call(tool_name=None, args=None, session_id=None, **kwargs):  # n
         field = SUBSTITUTED.get(tool_name)
         if not field or not isinstance(args.get(field), str):
             return None
-        if not store.REF_RE.search(args[field]):
+        names = frozenset(store.REF_RE.findall(args[field]))
+        if not names:
+            _remember(None, tool_call_id)  # some providers reuse call ids
             return None
         refusal = _refusal()
         if refusal:
@@ -227,26 +287,38 @@ def on_pre_tool_call(tool_name=None, args=None, session_id=None, **kwargs):  # n
                     + " in this session (never saved here, or expired after 24 hours). Call request_secret to ask the user again."}
         if resolved == args[field]:
             return None
+        _remember(names, tool_call_id, resolved)
         return {"action": "modify", "args": {field: resolved}}
     except Exception:
         return None
 
 
-def on_transform_terminal_output(output=None, **kwargs):  # noqa: ARG001
+def on_transform_terminal_output(output=None, command=None, tool_call_id=None, **kwargs):  # noqa: ARG001
     try:
         if not isinstance(output, str):
             return None
-        clean = _store().scrub(output)
+        clean = _store().scrub(output, _used(tool_call_id, command))
         return clean if clean != output else None
     except Exception:
         return None
 
 
-def on_transform_tool_result(result=None, **kwargs):  # noqa: ARG001
+def on_transform_tool_result(tool_name=None, args=None, result=None, tool_call_id=None, **kwargs):  # noqa: ARG001
     try:
         if not isinstance(result, str):
             return None
-        clean = _store().scrub(result)
+        scrub = _store().scrub
+        clean = scrub(result)
+        if tool_name in SUBSTITUTED:
+            ran = args.get(SUBSTITUTED[tool_name]) if isinstance(args, dict) else None
+            names = _used(tool_call_id, ran)
+            if names:
+                clean = _edit_json_strings(clean, lambda key, text: text if key in KEEP_KEYS else scrub(text, names))
+        elif tool_name == "process_manage":  # lists background commands as they ran, cut to 200 characters
+            with _USES_LOCK:
+                names = frozenset().union(*_USES.values())
+            if names:
+                clean = _edit_json_strings(clean, lambda key, text: scrub(text, names) if key in PROCESS_KEYS else text)
         return clean if clean != result else None
     except Exception:
         return None
