@@ -214,7 +214,9 @@ function Watcher() {
       : null
 
   return jsxs('span', {
-    className: 'inline-flex h-full',
+    // The app paints every status bar item as a chip, so an empty one shows as a blank pill.
+    // Hidden, not unmounted: the dialogs below live outside this element and must keep their state.
+    className: chip ? 'inline-flex h-full' : 'hidden',
     children: [
       chip,
       showDialog ? jsx(RequestDialog, { request: current }) : null,

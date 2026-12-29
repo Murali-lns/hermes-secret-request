@@ -17,7 +17,7 @@ async function loadPlugin() {
 export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } }
 export const host = { notify: () => {} }
 export const queryClient = { invalidateQueries: () => {} }
-export const useQuery = () => ({ data: null })
+export const useQuery = () => ({ data: globalThis.srPending ?? null })
 export const useValue = a => a.get()
 export const PALETTE_AREA = 'palette'
 export const [Button, Codicon, ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, Tip] =
@@ -57,4 +57,20 @@ test('the password field is masked by default and the value only goes to /answer
   assert.match(src, /type: shown \? 'text' : 'password'/)
   assert.match(src, /send\('\/answer', \{ id: request\.id, value \}/)
   assert.ok(!/composer|insertText|writeClipboard|localStorage|storage\.set/.test(src))
+})
+
+test('the status bar item takes no space until there is a request or a saved value', async () => {
+  const plugin = await loadPlugin()
+  const seen = []
+  plugin.register({ register: c => seen.push(c), rest: async () => ({}) })
+  const watcher = seen[0].render()
+  const classes = pending => {
+    globalThis.srPending = pending
+    const out = watcher.t(watcher.p)
+    delete globalThis.srPending
+    return out.p.className.split(' ')
+  }
+  assert.deepEqual(classes({ requests: [], saved: [] }), ['hidden'])
+  assert.ok(classes({ requests: [], saved: [{ name: 'A', expires_in_minutes: 5 }] }).includes('inline-flex'))
+  assert.ok(classes({ requests: [{ id: '1', name: 'A' }], saved: [] }).includes('inline-flex'))
 })
